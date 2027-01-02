@@ -873,9 +873,9 @@ func (r *ApplicationSetReconciler) createOrUpdateInCluster(ctx context.Context, 
 		})
 	}
 
-	if err := g.Wait(); errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
+	// Recorded JQ timeouts are reported below even when a sibling aborted the group with a context
+	// error, so save the error and emit the warning events before returning it.
+	waitErr := g.Wait()
 	if r.Recorder != nil {
 		// One warning event per ApplicationSet per reconcile, naming the side(s) that timed out
 		// and a few example Applications, so operators can tell a generated-side timeout from a
@@ -915,6 +915,9 @@ func (r *ApplicationSetReconciler) createOrUpdateInCluster(ctx context.Context, 
 				r.Recorder.Eventf(&applicationSet, corev1.EventTypeWarning, "JQNormalizationTimeout", "Aborted updating %d Applications on the %s due to JQ normalization timeout (examples: %s)", len(timeoutApps), side, strings.Join(quotedExamples, ", "))
 			}
 		}
+	}
+	if errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded) {
+		return waitErr
 	}
 	return firstAppError(appErrors)
 }
