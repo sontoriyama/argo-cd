@@ -887,8 +887,7 @@ func (r *ApplicationSetReconciler) createOrUpdateInCluster(ctx context.Context, 
 				continue
 			}
 			timeoutApps = append(timeoutApps, appName)
-			var sideErr *argodiff.JQTimeoutSideError
-			if errors.As(appErr, &sideErr) {
+			if sideErr, ok := errors.AsType[*argodiff.JQTimeoutSideError](appErr); ok {
 				liveSide = liveSide || sideErr.Live
 				generatedSide = generatedSide || sideErr.Generated
 			}
