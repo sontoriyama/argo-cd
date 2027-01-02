@@ -17,6 +17,7 @@ import (
 
 	"github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
 	"github.com/argoproj/argo-cd/v3/util/argo"
+	argodiff "github.com/argoproj/argo-cd/v3/util/argo/diff"
 	"github.com/argoproj/argo-cd/v3/util/argo/normalizers"
 )
 
@@ -399,24 +400,30 @@ func TestCreateOrUpdateAbortsOnJQTimeout(t *testing.T) {
 
 	boolPtr := func(b bool) *bool { return &b }
 	testCases := []struct {
-		name               string
-		liveAutomated      *v1alpha1.SyncPolicyAutomated
-		generatedAutomated *v1alpha1.SyncPolicyAutomated
+		name                string
+		liveAutomated       *v1alpha1.SyncPolicyAutomated
+		generatedAutomated  *v1alpha1.SyncPolicyAutomated
+		expectLiveSide      bool
+		expectGeneratedSide bool
 	}{
 		{
 			name:               "live_side_timeout",
 			liveAutomated:      &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)},
 			generatedAutomated: nil,
+			expectLiveSide:     true,
 		},
 		{
-			name:               "generated_side_timeout",
-			liveAutomated:      nil,
-			generatedAutomated: &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)},
+			name:                "generated_side_timeout",
+			liveAutomated:       nil,
+			generatedAutomated:  &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)},
+			expectGeneratedSide: true,
 		},
 		{
-			name:               "both_sides_timeout",
-			liveAutomated:      &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)},
-			generatedAutomated: &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(false), SelfHeal: boolPtr(false)},
+			name:                "both_sides_timeout",
+			liveAutomated:       &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)},
+			generatedAutomated:  &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(false), SelfHeal: boolPtr(false)},
+			expectLiveSide:      true,
+			expectGeneratedSide: true,
 		},
 	}
 
@@ -454,6 +461,10 @@ func TestCreateOrUpdateAbortsOnJQTimeout(t *testing.T) {
 
 			require.ErrorIs(t, err, normalizers.ErrJQExecutionTimeout)
 			require.NotErrorIs(t, err, context.DeadlineExceeded)
+			var sideErr *argodiff.JQTimeoutSideError
+			require.ErrorAs(t, err, &sideErr)
+			assert.Equal(t, tc.expectLiveSide, sideErr.Live)
+			assert.Equal(t, tc.expectGeneratedSide, sideErr.Generated)
 			assert.Equal(t, controllerutil.OperationResultNone, op)
 
 			persisted := &v1alpha1.Application{}

@@ -59,6 +59,7 @@ import (
 
 	argov1alpha1 "github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
 	argoutil "github.com/argoproj/argo-cd/v3/util/argo"
+	argodiff "github.com/argoproj/argo-cd/v3/util/argo/diff"
 	"github.com/argoproj/argo-cd/v3/util/argo/normalizers"
 
 	"github.com/argoproj/argo-cd/v3/pkg/apis/application"
@@ -876,22 +877,44 @@ func (r *ApplicationSetReconciler) createOrUpdateInCluster(ctx context.Context, 
 		return err
 	}
 	if r.Recorder != nil {
-		var timeoutCount int
-		var firstTimeoutApp string
+		// One warning event per ApplicationSet per reconcile, naming the side(s) that timed out
+		// and a few example Applications, so operators can tell a generated-side timeout from a
+		// live-side one without flooding events per Application.
+		var timeoutApps []string
+		var liveSide, generatedSide bool
 		for appName, appErr := range appErrors {
-			if errors.Is(appErr, normalizers.ErrJQExecutionTimeout) {
-				timeoutCount++
-				if firstTimeoutApp == "" || appName < firstTimeoutApp {
-					firstTimeoutApp = appName
-				}
+			if !errors.Is(appErr, normalizers.ErrJQExecutionTimeout) {
+				continue
+			}
+			timeoutApps = append(timeoutApps, appName)
+			var sideErr *argodiff.JQTimeoutSideError
+			if errors.As(appErr, &sideErr) {
+				liveSide = liveSide || sideErr.Live
+				generatedSide = generatedSide || sideErr.Generated
 			}
 		}
-		switch timeoutCount {
-		case 0:
-		case 1:
-			r.Recorder.Eventf(&applicationSet, corev1.EventTypeWarning, "JQNormalizationTimeout", "Aborted updating Application %q due to JQ normalization timeout", firstTimeoutApp)
-		default:
-			r.Recorder.Eventf(&applicationSet, corev1.EventTypeWarning, "JQNormalizationTimeout", "Aborted updating %d Applications (first: %q) due to JQ normalization timeout", timeoutCount, firstTimeoutApp)
+		if len(timeoutApps) > 0 {
+			slices.Sort(timeoutApps)
+			side := "live side"
+			switch {
+			case liveSide && generatedSide:
+				side = "live and generated sides"
+			case generatedSide && !liveSide:
+				side = "generated side"
+			}
+			examples := timeoutApps
+			if len(examples) > 3 {
+				examples = examples[:3]
+			}
+			quotedExamples := make([]string, len(examples))
+			for i, name := range examples {
+				quotedExamples[i] = fmt.Sprintf("%q", name)
+			}
+			if len(timeoutApps) == 1 {
+				r.Recorder.Eventf(&applicationSet, corev1.EventTypeWarning, "JQNormalizationTimeout", "Aborted updating Application %s on the %s due to JQ normalization timeout", quotedExamples[0], side)
+			} else {
+				r.Recorder.Eventf(&applicationSet, corev1.EventTypeWarning, "JQNormalizationTimeout", "Aborted updating %d Applications on the %s due to JQ normalization timeout (examples: %s)", len(timeoutApps), side, strings.Join(quotedExamples, ", "))
+			}
 		}
 	}
 	return firstAppError(appErrors)

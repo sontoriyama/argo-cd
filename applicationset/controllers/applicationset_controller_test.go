@@ -6226,4 +6226,125 @@ func TestCreateOrUpdateInClusterJQTimeoutEmitsWarningAndContinuesSiblings(t *tes
 	require.Len(t, warningEvents, 1, "expected exactly 1 aggregated Warning JQNormalizationTimeout event, got: %v", warningEvents)
 	assert.Contains(t, warningEvents[0], "2 Applications")
 	assert.Contains(t, warningEvents[0], "app-a")
+	assert.Contains(t, warningEvents[0], "app-c")
+	assert.Contains(t, warningEvents[0], "live side")
+}
+
+func TestCreateOrUpdateInClusterJQTimeoutEmitsOneSideNamingEventPerApplicationSet(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	boolPtr := func(b bool) *bool { return &b }
+
+	newAppSet := func(name string) v1alpha1.ApplicationSet {
+		return v1alpha1.ApplicationSet{
+			Name:      name,
+			Namespace: "argocd",
+			UID:       "appset-uid",
+			Spec: v1alpha1.ApplicationSetSpec{
+				IgnoreApplicationDifferences: v1alpha1.ApplicationSetIgnoreDifferences{
+					{
+						JQPathExpressions: []string{
+							`.spec.syncPolicy.automated | select(. != null) | until(true==false; [.] + [1])`,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	newApp := func(name string, automated *v1alpha1.SyncPolicyAutomated, targetRevision string) v1alpha1.Application {
+		var syncPolicy *v1alpha1.SyncPolicy
+		if automated != nil {
+			syncPolicy = &v1alpha1.SyncPolicy{Automated: automated}
+		}
+		return v1alpha1.Application{
+			APIVersion: "argoproj.io/v1alpha1",
+			Kind:       "Application",
+			Name:       name,
+			Namespace:  "argocd",
+			Spec: v1alpha1.ApplicationSpec{
+				Project: "default",
+				Source: &v1alpha1.ApplicationSource{
+					RepoURL:        "https://github.com/argoproj/argocd-example-apps.git",
+					Path:           "guestbook",
+					TargetRevision: targetRevision,
+				},
+				Destination: v1alpha1.ApplicationDestination{
+					Server:    "https://kubernetes.default.svc",
+					Namespace: "guestbook",
+				},
+				SyncPolicy: syncPolicy,
+			},
+		}
+	}
+
+	// ApplicationSet "live-set": both Applications time out on the live side only.
+	liveSet := newAppSet("live-set")
+	live1 := newApp("live-1", &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)}, "v1")
+	live2 := newApp("live-2", &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)}, "v1")
+	desiredLive1 := newApp("live-1", nil, "v2")
+	desiredLive2 := newApp("live-2", nil, "v2")
+
+	// ApplicationSet "both-set": one Application times out on both sides.
+	bothSet := newAppSet("both-set")
+	both1 := newApp("both-1", &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)}, "v1")
+	desiredBoth1 := newApp("both-1", &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(false), SelfHeal: boolPtr(false)}, "v2")
+
+	// ApplicationSet "generated-set": one Application times out on the generated side only.
+	generatedSet := newAppSet("generated-set")
+	generated1 := newApp("generated-1", nil, "v1")
+	desiredGenerated1 := newApp("generated-1", &v1alpha1.SyncPolicyAutomated{Prune: boolPtr(true), SelfHeal: boolPtr(true)}, "v2")
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&liveSet, &bothSet, &generatedSet, live1.DeepCopy(), live2.DeepCopy(), both1.DeepCopy(), generated1.DeepCopy()).Build()
+	recorder := record.NewFakeRecorder(10)
+
+	r := &ApplicationSetReconciler{
+		Client:                       c,
+		Scheme:                       scheme,
+		Recorder:                     recorder,
+		ConcurrentApplicationUpdates: 3,
+	}
+
+	logCtx := log.WithField("applicationset", "multiple")
+	require.ErrorIs(t, r.createOrUpdateInCluster(t.Context(), logCtx, liveSet, []v1alpha1.Application{desiredLive1, desiredLive2}), normalizers.ErrJQExecutionTimeout)
+	require.ErrorIs(t, r.createOrUpdateInCluster(t.Context(), logCtx, bothSet, []v1alpha1.Application{desiredBoth1}), normalizers.ErrJQExecutionTimeout)
+	require.ErrorIs(t, r.createOrUpdateInCluster(t.Context(), logCtx, generatedSet, []v1alpha1.Application{desiredGenerated1}), normalizers.ErrJQExecutionTimeout)
+
+	var warningEvents []string
+	for len(recorder.Events) > 0 {
+		ev := <-recorder.Events
+		if strings.Contains(ev, corev1.EventTypeWarning) && strings.Contains(ev, "JQNormalizationTimeout") {
+			warningEvents = append(warningEvents, ev)
+		}
+	}
+	require.Len(t, warningEvents, 3, "expected one Warning JQNormalizationTimeout event per ApplicationSet, got: %v", warningEvents)
+
+	var liveEvent, bothEvent, generatedEvent string
+	for _, ev := range warningEvents {
+		switch {
+		case strings.Contains(ev, "live-1"):
+			liveEvent = ev
+		case strings.Contains(ev, "both-1"):
+			bothEvent = ev
+		case strings.Contains(ev, "generated-1"):
+			generatedEvent = ev
+		}
+	}
+	require.NotEmpty(t, liveEvent, "expected an event for live-set, got: %v", warningEvents)
+	require.NotEmpty(t, bothEvent, "expected an event for both-set, got: %v", warningEvents)
+	require.NotEmpty(t, generatedEvent, "expected an event for generated-set, got: %v", warningEvents)
+
+	assert.Contains(t, liveEvent, "2 Applications")
+	assert.Contains(t, liveEvent, "live-1")
+	assert.Contains(t, liveEvent, "live-2")
+	assert.Contains(t, liveEvent, "on the live side")
+
+	assert.Contains(t, bothEvent, `Application "both-1"`)
+	assert.Contains(t, bothEvent, "on the live and generated sides")
+
+	assert.Contains(t, generatedEvent, `Application "generated-1"`)
+	assert.Contains(t, generatedEvent, "on the generated side")
 }
