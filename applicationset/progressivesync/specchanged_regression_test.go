@@ -1,6 +1,7 @@
 package progressivesync
 
 import (
+	"context"
 	"testing"
 
 	"github.com/argoproj/argo-cd/gitops-engine/v3/pkg/health"
@@ -11,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	argov1alpha1 "github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
+	"github.com/argoproj/argo-cd/v3/util/argo/normalizers"
 )
 
 // Regression tests for the progressive-sync reconcile loop: updateApplicationSetApplicationStatus
@@ -203,4 +205,48 @@ func TestDisableAutomatedSyncIsIdempotentAcrossEnabledStates(t *testing.T) {
 					"comparer always see the same value")
 		})
 	}
+}
+
+// statusWriteRecorder records whether the status write was reached, so a test can assert the
+// reconcile was aborted before anything was persisted.
+type statusWriteRecorder struct {
+	testDeps
+	written bool
+}
+
+func (d *statusWriteRecorder) SetAppSetApplicationStatus(_ context.Context, _ *log.Entry, _ *argov1alpha1.ApplicationSet, _ []argov1alpha1.ApplicationSetApplicationStatus) error {
+	d.written = true
+	return nil
+}
+
+// A comparison timeout is transient, not a persistent rule failure. If it only warns, this pass goes
+// on to the write path (which re-runs the same rules under its own deadline and may well succeed),
+// and the next pass sees matching specs with an unchanged revision, so RollingSync never gates the
+// Application to Waiting and it stays OutOfSync with automated sync disabled. The timeout must abort
+// the reconcile before any write instead.
+func TestJQTimeoutComparisonAbortsBeforeWriting(t *testing.T) {
+	t.Parallel()
+
+	appSet := regressionAppSet(argov1alpha1.ApplicationSetIgnoreDifferences{
+		// Never terminates while syncPolicy.automated is set, so normalization hits the JQ timeout.
+		{JQPathExpressions: []string{`.spec.syncPolicy.automated | select(. != null) | until(true==false; [.] + [1])`}},
+	})
+	live := regressionApp("refs/heads/does-not-exist", new(false))
+	desired := regressionApp("HEAD", nil)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, argov1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&appSet).WithStatusSubresource(&appSet).Build()
+	deps := &statusWriteRecorder{}
+	m := NewManager(c, c, nil, deps)
+
+	statuses, err := m.UpdateApplicationSetApplicationStatus(t.Context(), log.NewEntry(log.New()),
+		&appSet, []argov1alpha1.Application{live}, []argov1alpha1.Application{desired},
+		map[string]int{"storm-a": 0})
+
+	require.ErrorIs(t, err, normalizers.ErrJQExecutionTimeout,
+		"a comparison timeout must abort the reconcile so this pass cannot go on to patch the Application")
+	require.ErrorContains(t, err, `"storm-a"`)
+	assert.Nil(t, statuses, "no status is computed when the comparison cannot complete")
+	assert.False(t, deps.written, "the status write must not happen when the comparison timed out")
 }

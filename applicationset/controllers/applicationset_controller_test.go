@@ -6230,6 +6230,80 @@ func TestCreateOrUpdateInClusterJQTimeoutEmitsWarningAndContinuesSiblings(t *tes
 	assert.Contains(t, warningEvents[0], "live side")
 }
 
+// A recorded JQ timeout must still be reported when a sibling aborts the group with a context
+// error; returning the context error first used to drop the warning event for that reconcile.
+func TestCreateOrUpdateInClusterJQTimeoutEmitsWarningBeforeReturningContextError(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	newApp := func(name string) v1alpha1.Application {
+		return v1alpha1.Application{
+			APIVersion: "argoproj.io/v1alpha1",
+			Kind:       "Application",
+			Name:       name,
+			Namespace:  "argocd",
+			Spec: v1alpha1.ApplicationSpec{
+				Project: "default",
+				Source: &v1alpha1.ApplicationSource{
+					RepoURL:        "https://github.com/argoproj/argocd-example-apps.git",
+					Path:           "guestbook",
+					TargetRevision: "v2",
+				},
+				Destination: v1alpha1.ApplicationDestination{
+					Server:    "https://kubernetes.default.svc",
+					Namespace: "guestbook",
+				},
+			},
+		}
+	}
+
+	appSet := v1alpha1.ApplicationSet{
+		Name:      "test-appset",
+		Namespace: "argocd",
+		UID:       "test-uid",
+	}
+
+	// app-a fails with a JQ normalization timeout, app-b with a context deadline error. Neither
+	// reaches the API server: the errors are injected at the client read so the outcome does not
+	// depend on goroutine scheduling.
+	timeoutErr := fmt.Errorf("JQ normalization timed out: %w", normalizers.ErrJQExecutionTimeout)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(_ context.Context, _ crtclient.WithWatch, key crtclient.ObjectKey, _ crtclient.Object, _ ...crtclient.GetOption) error {
+				if key.Name == "app-a" {
+					return timeoutErr
+				}
+				return context.DeadlineExceeded
+			},
+		}).Build()
+	recorder := record.NewFakeRecorder(10)
+
+	r := &ApplicationSetReconciler{
+		Client:                       c,
+		Scheme:                       scheme,
+		Recorder:                     recorder,
+		ConcurrentApplicationUpdates: 2,
+	}
+
+	logCtx := log.WithField("applicationset", appSet.Name)
+	err := r.createOrUpdateInCluster(t.Context(), logCtx, appSet, []v1alpha1.Application{newApp("app-a"), newApp("app-b")})
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, normalizers.ErrJQExecutionTimeout)
+
+	var warningEvents []string
+	for len(recorder.Events) > 0 {
+		ev := <-recorder.Events
+		if strings.Contains(ev, corev1.EventTypeWarning) && strings.Contains(ev, "JQNormalizationTimeout") {
+			warningEvents = append(warningEvents, ev)
+		}
+	}
+	require.Len(t, warningEvents, 1, "the recorded JQ timeout must be reported even when a sibling aborts with a context error, got: %v", warningEvents)
+	assert.Contains(t, warningEvents[0], "app-a")
+}
+
 func TestCreateOrUpdateInClusterJQTimeoutEmitsOneSideNamingEventPerApplicationSet(t *testing.T) {
 	t.Parallel()
 

@@ -601,11 +601,19 @@ func (m *Manager) UpdateApplicationSetApplicationStatus(ctx context.Context, log
 			disableAutomatedSync(desiredForCompare)
 
 			equivalent, cmpErr := utils.SpecsEquivalent(diffConfig, &app, desiredForCompare)
-			if cmpErr != nil {
+			switch {
+			case errors.Is(cmpErr, normalizers.ErrJQExecutionTimeout):
+				// A timeout is transient, unlike the persistent failures below. Leaving specChanged
+				// false would let this reconcile reach the write path, which re-runs the same rules
+				// under its own deadline; if it succeeds, the next reconcile sees matching specs and
+				// the revision is unchanged, so the Application is never gated to Waiting. Abort before
+				// anything is patched and let the reconcile retry.
+				return nil, fmt.Errorf("timed out comparing desired and live specs for Application %q: %w", app.Name, cmpErr)
+			case cmpErr != nil:
 				// Failures here are persistent (for example a malformed jsonPointer), so reporting
 				// "changed" would loop forever. Leave the status alone and surface it.
 				statusLogCtx.WithError(cmpErr).Warn("could not compare desired and live specs; leaving progressive sync status unchanged")
-			} else {
+			default:
 				specChanged = !equivalent
 			}
 		}
